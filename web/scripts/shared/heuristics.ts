@@ -137,6 +137,66 @@ export function analyzeClassUnitPrices(rows: UnitPriceRow[]): UnitPriceCheck[] {
   });
 }
 
+export interface MonthlyFeeRowCheck {
+  isMismatch: boolean;
+  note: string | null;
+}
+
+export interface MonthlyFeeAnalysis {
+  isLikelyMonthly: boolean;
+  /** 同班多數學費（疑似月費）；非疑似月費班時為 null。 */
+  modeAmount: number | null;
+  modeCount: number;
+  /** 參與判定的列數（有學費金額與堂數者）。 */
+  total: number;
+  rows: MonthlyFeeRowCheck[];
+}
+
+/** 疑似月費班的最少「同額且除不盡」列數（Issue #275 擁有者裁決：同班大量相同除不盡）。 */
+export const MONTHLY_FEE_MIN_INDIVISIBLE_ROWS = 3;
+
+/**
+ * 疑似月費班判定（Issue #275 擁有者裁決 2026-12-06）。
+ *
+ * 米豆奶對月費班也寫堂數，無法從明細文字分辨；也不得以班名猜測（§9.0）。改依報表數字：
+ * 同班學費眾數為唯一最多、佔可判定列 >= 50%，且該金額除不盡堂數的列 >= 3 → 疑似月費班。
+ * 疑似月費班改檢查同班月費一致：學費不等於眾數者標示。只列出差異，不判定哪個金額正確（D17）。
+ * 呼叫端須只傳入按堂計價班的學費列（折扣前金額）。
+ */
+export function analyzeMonthlyFeeClass(rows: UnitPriceRow[]): MonthlyFeeAnalysis {
+  const usable = (r: UnitPriceRow) => r.tuitionAmount != null && r.sessions != null && r.sessions > 0;
+  const freq = new Map<number, number>();
+  for (const r of rows) {
+    if (usable(r)) freq.set(r.tuitionAmount!, (freq.get(r.tuitionAmount!) ?? 0) + 1);
+  }
+  const total = [...freq.values()].reduce((a, b) => a + b, 0);
+  const none: MonthlyFeeAnalysis = {
+    isLikelyMonthly: false, modeAmount: null, modeCount: 0, total,
+    rows: rows.map(() => ({ isMismatch: false, note: null })),
+  };
+  const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]);
+  if (!sorted.length) return none;
+  const [modeAmount, modeCount] = sorted[0];
+  if ((sorted[1]?.[1] ?? 0) >= modeCount || modeCount / total < 0.5) return none;
+  const indivisible = rows.filter((r) => usable(r) && r.tuitionAmount === modeAmount && modeAmount % r.sessions! !== 0).length;
+  if (indivisible < MONTHLY_FEE_MIN_INDIVISIBLE_ROWS) return none;
+
+  const fmt = (n: number) => n.toLocaleString('zh-TW');
+  return {
+    isLikelyMonthly: true,
+    modeAmount,
+    modeCount,
+    total,
+    rows: rows.map((r) => {
+      if (r.tuitionAmount == null || r.tuitionAmount === modeAmount) return { isMismatch: false, note: null };
+      return {
+        isMismatch: true,
+        note: `疑似月費班：同班多數學費為 ${fmt(modeAmount)} 元（${modeCount}／${total} 列），此列 ${fmt(r.tuitionAmount)} 元，月費和同班其他人不同，請人工確認。`,
+      };
+    }),
+  };
+}
+
 /**
  * 同班堂數眾數與偏離分析。
  * 若某堂數佔全班 >= 50%，定義為常規堂數；少數偏離者標示為 outlier。

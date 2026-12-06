@@ -48,7 +48,7 @@ import { defineCategories, formatCategorySummary, formatHumanReviewList } from '
 import { renderShell, escapeHtml } from './shared/report-shell.ts';
 import { assertProjectRoot, assertOutputOutsideProject } from './shared/project-guard.ts';
 import { RATE_PATTERNS } from './shared/report-xlsx.ts';
-import { checkTuitionDivisibility, analyzeClassSessions, analyzeClassUnitPrices, analyzeClassAncillaryNorms, isFareItem } from './shared/heuristics.ts';
+import { checkTuitionDivisibility, analyzeClassSessions, analyzeClassUnitPrices, analyzeMonthlyFeeClass, analyzeClassAncillaryNorms, isFareItem } from './shared/heuristics.ts';
 
 const SHEET_NAME = '班級營收狀況';
 
@@ -929,7 +929,39 @@ export function compare(reportStudents, webStudents, asOfDate, amountLookup = un
   }
 
   // 堂數一致性分析、整除性檢驗與同班單價一致性（僅按堂計價班）
-  for (const classItems of recordsByClass.values()) {
+  /** 疑似月費班（Issue #275）：班級層級清單，每班一筆，另列於 HTML 獨立區塊。 */
+  const monthlyFeeClasses = [];
+  for (const [className, classItems] of recordsByClass.entries()) {
+    // 疑似月費班（Issue #275 擁有者裁決）：依報表數字判定，不以班名猜測（§9.0）。
+    // 月費與堂數無關，故不做堂數／整除／單價三項檢驗，改檢查同班月費一致。
+    const monthly = analyzeMonthlyFeeClass(
+      classItems.map((i) => ({ tuitionAmount: i.tuitionAmount, sessions: i.sessions })),
+    );
+    if (monthly.isLikelyMonthly) {
+      const fmt = (n) => n.toLocaleString('zh-TW');
+      let mismatchCount = 0;
+      for (const [itemIndex, item] of classItems.entries()) {
+        const rec = records[item.index];
+        const check = monthly.rows[itemIndex];
+        if (check.isMismatch) {
+          mismatchCount += 1;
+          markDeviation(rec);
+          rec.note.tags = rec.note.tags || [];
+          if (!rec.note.tags.includes('月費不一致')) rec.note.tags.push('月費不一致');
+          if (!rec.note.notes.includes(check.note)) rec.note.notes.push(check.note);
+        } else {
+          rec.note.notes.push(`疑似月費班（同班 ${monthly.modeCount}／${monthly.total} 列學費皆為 ${fmt(monthly.modeAmount)} 元），未執行堂數／整除／單價檢驗。`);
+        }
+      }
+      monthlyFeeClasses.push({
+        className,
+        modeAmount: monthly.modeAmount,
+        modeCount: monthly.modeCount,
+        total: monthly.total,
+        mismatchCount,
+      });
+      continue;
+    }
     const sessionAnalysis = analyzeClassSessions(classItems);
     const unitPriceChecks = analyzeClassUnitPrices(
       classItems.map((i) => ({ tuitionAmount: i.tuitionAmount, sessions: i.sessions })),
@@ -1104,7 +1136,7 @@ export function compare(reportStudents, webStudents, asOfDate, amountLookup = un
     return a.name.localeCompare(b.name, 'zh-Hant');
   });
 
-  return { records, duplicates, fareItems, enhancement };
+  return { records, duplicates, fareItems, enhancement, monthlyFeeClasses };
 }
 
 // ---------------------------------------------------------------- HTML
@@ -1137,7 +1169,7 @@ export const INSIGHT_GROUPS = [
   {
     key: 'sessionAnomaly',
     title: '堂數或單價異常（需人工確認）',
-    hint: '包含堂數偏離同班常規眾數、學費金額除以堂數無法整除、同班每堂單價不一致，以及學雜費偏離同班常模。已歸入其他分類（如折扣差異）但帶有偏離者也列在此。請確認是否為插班、請假扣款或單價計費特例。',
+    hint: '包含堂數偏離同班常規眾數、學費金額除以堂數無法整除、同班每堂單價不一致、疑似月費班的月費不一致（和同班多數學費不同），以及學雜費偏離同班常模。已歸入其他分類（如折扣差異）但帶有偏離者也列在此。請確認是否為插班、請假扣款或單價計費特例。',
     variant: 'alert-warning',
   },
   {
@@ -1165,6 +1197,25 @@ export const INSIGHT_GROUPS = [
     variant: 'alert-neutral',
   },
 ];
+
+/**
+ * 疑似月費班區塊（Issue #275）。班級層級、每班列一次，取代過去在「堂數或單價異常」群組中
+ * 逐列重複出現的「除不盡」說明。判定依報表數字（同班多數學費相同且除不盡堂數），
+ * 只是推測，故以「請確認」呈現，不判定哪一邊正確（D17）。
+ */
+function renderMonthlyFeeSection(monthlyFeeClasses) {
+  const items = monthlyFeeClasses ?? [];
+  if (!items.length) return '';
+  const fmt = (n) => n.toLocaleString('zh-TW');
+  const list = items
+    .map((c) => `<li><strong>${escapeHtml(c.className)}</strong>：${c.modeCount}／${c.total} 列學費皆為 ${escapeHtml(fmt(c.modeAmount))} 元${c.mismatchCount ? `，另有 ${c.mismatchCount} 列金額不同（列在「堂數或單價異常」，標「月費不一致」）` : '，全班一致'}</li>`)
+    .join('');
+  return `<div class="alert alert-warning" id="monthly-fee-classes">
+  <strong>疑似月費班：請確認是否為月費班級（${items.length} 班）</strong>
+  <ul>${list}</ul>
+  <p class="hint">這些班同班多數學生學費相同、但除不盡堂數，判斷可能收月費。工具已不對這些班做堂數、整除與每堂單價檢查，改檢查同班月費是否一致。若其實是按堂計價，請逐列人工核對學費與堂數。</p>
+</div>`;
+}
 
 function renderInsightGroups(records, registry) {
   return INSIGHT_GROUPS
@@ -1400,7 +1451,7 @@ export function renderHtml(records, meta) {
   return renderShell({
     title: '按堂計價收費核對與財務報表比對報告',
     logoBadge: '按堂計價比對',
-    description: '以每一筆學費列為單位，比對「兒童美語」與「國小數學」之**適用折扣率**。\n    按堂計價採堂數 × 單價、**無收費級距制度**，故本報告不比對天數。\n    堂數與學費金額不與系統比對（系統端尚無每堂單價欄位，#118）；僅暫行以報表自身數字篩出「學費除不盡堂數」與「同班每堂單價不一致」，列為需人工確認，不判定任一邊正確。\n    比對目的為找出差異並標示可能成因，不預設任一資料來源為正確。',
+    description: '以每一筆學費列為單位，比對「兒童美語」與「國小數學」之**適用折扣率**。\n    按堂計價採堂數 × 單價、**無收費級距制度**，故本報告不比對天數。\n    堂數與學費金額不與系統比對（系統端尚無每堂單價欄位，#118）；僅暫行以報表自身數字篩出「學費除不盡堂數」與「同班每堂單價不一致」，列為需人工確認，不判定任一邊正確；同班多數學費相同且除不盡者另列為疑似月費班，改查同班月費一致。\n    比對目的為找出差異並標示可能成因，不預設任一資料來源為正確。',
     meta: [
       { label: '網頁系統名單', value: `${meta.asOfDate} 米豆奶匯出` },
       { label: 'Run', value: meta.runId },
@@ -1422,7 +1473,7 @@ export function renderHtml(records, meta) {
       { label: '非標準折扣', value: nonStandardCount, sub: '需人工確認', tone: 'plain' },
       { label: '需人工判讀', value: needsHumanCount, tone: 'neutral', sub: `非標準 ${nonStandardCount}・非標準（分類在他處）${nonStandardElsewhereCount}・異常 ${count('SESSION_ANOMALY')}・偏離（分類在他處）${deviationOnlyCount}・未開單 ${count('ROSTER_NOT_BILLED')}・名單已無 ${count('NOT_IN_WEB')}・無法自動比對 ${unparsedCount}・同名 ${count('UNPAIRABLE')}・無學費 ${count('EXCEL_NO_TUITION')}` },
     ],
-    insightHtml: renderInsightGroups(records, CATEGORIES),
+    insightHtml: renderMonthlyFeeSection(meta.monthlyFeeClasses) + renderInsightGroups(records, CATEGORIES),
     extraInsights: [],
     columns: [
       { key: 'name', heading: '姓名', sticky: true },
@@ -1573,7 +1624,7 @@ async function main() {
   }
 
   const ancillaryFees = collectAncillaryFees(ws, REPORT_SUBJECTS);
-  const { records, duplicates, fareItems, enhancement } = compare(reportStudents, students, asOfDate, {
+  const { records, duplicates, fareItems, enhancement, monthlyFeeClasses } = compare(reportStudents, students, asOfDate, {
     getAmount: (name, className) => amounts.getAmount(name, className),
   }, rateContext, ancillaryFees);
 
@@ -1593,6 +1644,7 @@ async function main() {
     duplicateNames: duplicates,
     fareItems,
     enhancement,
+    monthlyFeeClasses,
     amountColumns: amounts.classHeadings.length
       ? `${amounts.classHeadings.join('、')}、${NON_TUITION_HEADING}`
       : '（未偵測到）',
@@ -1617,6 +1669,9 @@ async function main() {
   if (enhancement.length) {
     const withDiscount = enhancement.filter((e) => e.hasDiscount).length;
     console.log(`加強班（不進比對，另列於 HTML「加強班折扣」區塊）：${enhancement.length} 位學生，有折扣 ${withDiscount} 位。`);
+  }
+  if (monthlyFeeClasses.length) {
+    console.log(`疑似月費班（請確認是否為月費班級，另列於 HTML 頂端）：${monthlyFeeClasses.map((c) => c.className).join('、')}。`);
   }
   console.log('報告已輸出：', outputPath);
 }
