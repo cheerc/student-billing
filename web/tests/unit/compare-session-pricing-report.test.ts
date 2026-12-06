@@ -1192,7 +1192,7 @@ describe('按堂計價帳務比對工具：報表解析契約', () => {
       const { records } = run275(KIWI_ROWS);
       for (const r of records.filter((x) => x.name !== '高額生')) {
         expect(r.statusCategory).toBe('MATCH');
-        expect(r.deviation).not.toBe(true);
+        expect(isNeedsHumanRecord(r)).toBe(false);
         expect(r.note.notes.join('')).not.toContain('無法整除');
       }
     });
