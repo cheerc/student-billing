@@ -1157,6 +1157,96 @@ describe('按堂計價帳務比對工具：報表解析契約', () => {
     });
   });
 
+  /**
+   * Issue #275 擁有者裁決（2026-12-06）：按堂計價班若「同班多數學費相同、且除不盡堂數」，
+   * 判為**疑似月費班**——依報表數字判斷，不以班名猜測（§9.0）。疑似月費班：
+   *  - 不做堂數偏離、整除、同班單價三項檢驗（月費與堂數無關）；
+   *  - 改檢查同班月費一致：學費和同班多數不同者標偏離（月費不一致），需人工判讀；
+   *  - 班級層級另列一次「請確認是否為月費班級」（compare 回傳 monthlyFeeClasses、HTML 獨立區塊）。
+   * 判定門檻：學費眾數為唯一最多、佔有金額與堂數之列 >= 50%，且其中除不盡堂數者 >= 3 列。
+   * 預期值手算：4000÷18=222.22（除不盡）、5000÷18=277.78、7200÷18=400（整除）。
+   */
+  describe('compare：疑似月費班（Issue #275）', () => {
+    const KIWI = '兒童美語-Kiwi[團]';
+    const run275 = (rows: Record<string, [number, number]>) => {
+      const names = Object.keys(rows);
+      const report = names.map((n) => reportStudent(n, { tuitionRows: [`${KIWI} - ${rows[n]![1]} 堂課`] }));
+      const roster = names.map((n) => webStudent(n, {
+        personCode: `P-${n}`,
+        applicableEnglishBps: 10000,
+        enrollments: [{ rawToken: KIWI, baseName: '兒童美語-Kiwi', withdrawalDate: null }],
+      }));
+      return compare(
+        new Map(report.map((r) => [r.name as string, r])) as never,
+        roster as never[],
+        '2026-12-06',
+        { getAmount: (name: string) => ({ tuitionAmount: rows[name]![0], amountColumnHeading: KIWI, amountRoute: 'class-column' }) } as never,
+        LEGACY_V2_CONTEXT,
+      );
+    };
+    const KIWI_ROWS: Record<string, [number, number]> = {
+      生1: [4000, 18], 生2: [4000, 18], 生3: [4000, 18], 生4: [4000, 18], 高額生: [5000, 18],
+    };
+
+    it('4 人 4000／18 堂、1 人 5000／18 堂 → 多數列不再報除不盡，皆為 MATCH', () => {
+      const { records } = run275(KIWI_ROWS);
+      for (const r of records.filter((x) => x.name !== '高額生')) {
+        expect(r.statusCategory).toBe('MATCH');
+        expect(r.deviation).not.toBe(true);
+        expect(r.note.notes.join('')).not.toContain('無法整除');
+      }
+    });
+
+    it('學費和同班多數不同者 → 標月費不一致（需人工判讀），不報除不盡與單價', () => {
+      const { records } = run275(KIWI_ROWS);
+      const odd = records.find((r) => r.name === '高額生')!;
+      expect(odd.statusCategory).toBe('SESSION_ANOMALY');
+      expect(isNeedsHumanRecord(odd)).toBe(true);
+      expect(odd.note.tags).toContain('月費不一致');
+      const text = odd.note.notes.join('');
+      expect(text).toContain('4,000');
+      expect(text).toContain('5,000');
+      expect(text).not.toContain('無法整除');
+      expect(text).not.toContain('單價');
+    });
+
+    it('compare 回傳班級層級的疑似月費班清單（每班一筆）', () => {
+      const { monthlyFeeClasses } = run275(KIWI_ROWS);
+      expect(monthlyFeeClasses).toEqual([
+        { className: '兒童美語-Kiwi', modeAmount: 4000, modeCount: 4, total: 5, mismatchCount: 1 },
+      ]);
+    });
+
+    it('HTML 獨立列出「請確認是否為月費班級」區塊，每班一次；多數列不出現在堂數或單價異常群組', () => {
+      const { records, monthlyFeeClasses } = run275(KIWI_ROWS);
+      const html = renderHtml(records, {
+        runId: 'run-synth', asOfDate: '2026-12-06', xlsxPath: '/synthetic/report.xlsx',
+        ruleSetVersion: 'erp-tag-v2', numericPolicy: 'synthetic', rateSource: 'synthetic',
+        billAnchorDate: '2026-12-01', duplicateNames: [], amountColumns: '（合成）', monthlyFeeClasses,
+      } as never);
+      expect(html).toContain('id="monthly-fee-classes"');
+      expect(html).toContain('請確認是否為月費班級');
+      const section = html.slice(html.indexOf('id="monthly-fee-classes"'));
+      expect(section).toContain('兒童美語-Kiwi');
+      const anomalyGroup = html.slice(html.indexOf('堂數或單價異常（需人工確認）（'));
+      expect(anomalyGroup.split('</div>')[0]).toContain('（1 筆）');
+    });
+
+    it('只有 2 列相同除不盡 → 未達門檻，照舊逐列報除不盡', () => {
+      const { records, monthlyFeeClasses } = run275({ 甲: [4000, 18], 乙: [4000, 18] });
+      expect(monthlyFeeClasses).toEqual([]);
+      for (const r of records) expect(r.note.notes.join('')).toContain('無法整除');
+    });
+
+    it('多數學費可整除（7200／18）→ 視為按堂計價，不判月費；除不盡的少數照舊報', () => {
+      const { records, monthlyFeeClasses } = run275({
+        生1: [7200, 18], 生2: [7200, 18], 生3: [7200, 18], 不整除生: [4000, 18],
+      });
+      expect(monthlyFeeClasses).toEqual([]);
+      expect(records.find((r) => r.name === '不整除生')!.note.notes.join('')).toContain('無法整除');
+    });
+  });
+
   describe('compare：附加費用同班常模偵測', () => {
     it('同班多數收取書籍費 $1000，未收取者於 note 提示書籍費偏離常模', () => {
       const names = ['生1', '生2', '生3', '生4', '未收生'];
